@@ -1,9 +1,12 @@
 use byondapi::prelude::*;
 use byondapi::sys::CByondValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 
-const MAX_RAY_TILES: f32 = 28.0;
+const MAX_LOCAL_R: i32 = 32;
+const LOCAL_STRIDE: usize = (MAX_LOCAL_R as usize) * 2 + 1;
+const RAY_EPS: f32 = 0.00045;
+const WALL_INSET_DEPTH: f32 = 0.9;
 
 #[derive(Clone, Copy)]
 pub struct ShadowBox {
@@ -67,9 +70,7 @@ impl WorldMap {
     }
 }
 
-static WORLD_MAP: LazyLock<RwLock<WorldMap>> = LazyLock::new(|| {
-    RwLock::new(WorldMap::new())
-});
+static WORLD_MAP: LazyLock<RwLock<WorldMap>> = LazyLock::new(|| RwLock::new(WorldMap::new()));
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn init_map_bounds(argc: u32, argv: *const CByondValue) -> CByondValue {
@@ -165,154 +166,172 @@ pub unsafe extern "C" fn remove_box_by_id(argc: u32, argv: *const CByondValue) -
     ByondValue::new_num(1.0).0
 }
 
-#[inline(always)]
-fn project_ray_solid(start_x: f32, start_y: f32, px: f32, py: f32) -> (f32, f32) {
-    let dx = start_x - px;
-    let dy = start_y - py;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 0.001 {
-        return (start_x, start_y);
-    }
-    let nx = dx / dist;
-    let ny = dy / dist;
-    (start_x + nx * MAX_RAY_TILES, start_y + ny * MAX_RAY_TILES)
+struct LocalGrid {
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    cells: [u8; LOCAL_STRIDE * LOCAL_STRIDE],
 }
 
-fn has_los_to_turf(px: f32, py: f32, target_tx: i32, target_ty: i32, walls: &HashSet<(i32, i32)>) -> bool {
-    let tx = target_tx as f32 + 0.5;
-    let ty = target_ty as f32 + 0.5;
-    let dx = tx - px;
-    let dy = ty - py;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 0.6 {
-        return true;
+impl LocalGrid {
+    fn from_map(map: &WorldMap, center_x: i32, center_y: i32, z: i32, r_i32: i32) -> Self {
+        let r = r_i32.clamp(1, MAX_LOCAL_R);
+        let min_x = center_x - r;
+        let min_y = center_y - r;
+        let max_x = center_x + r;
+        let max_y = center_y + r;
+        let mut grid = Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            cells: [0; LOCAL_STRIDE * LOCAL_STRIDE],
+        };
+
+        for ty in min_y..=max_y {
+            let row = (ty - min_y) as usize * LOCAL_STRIDE;
+            for tx in min_x..=max_x {
+                let col = (tx - min_x) as usize;
+                grid.cells[row + col] = map.get(tx, ty, z);
+            }
+        }
+        grid
     }
 
-    let steps = (dist * 2.0).ceil() as i32;
-    let step_x = dx / (steps as f32);
-    let step_y = dy / (steps as f32);
-    let mut cx = px;
-    let mut cy = py;
+    #[inline(always)]
+    fn get(&self, x: i32, y: i32) -> u8 {
+        if x < self.min_x || x > self.max_x || y < self.min_y || y > self.max_y {
+            return 0;
+        }
+        let idx = (y - self.min_y) as usize * LOCAL_STRIDE + (x - self.min_x) as usize;
+        self.cells[idx]
+    }
 
-    for _ in 1..steps {
-        cx += step_x;
-        cy += step_y;
-        let check_x = cx.floor() as i32;
-        let check_y = cy.floor() as i32;
+    #[inline(always)]
+    fn is_wall(&self, x: i32, y: i32) -> bool {
+        self.get(x, y) == 1
+    }
+}
 
-        if walls.contains(&(check_x, check_y)) {
-            if check_x != target_tx || check_y != target_ty {
-                return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegKind {
+    Bound,
+    WallSouth,
+    WallNorth,
+    WallWest,
+    WallEast,
+    Tree,
+    Box,
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    dx: f32,
+    dy: f32,
+    kind: SegKind,
+}
+
+#[derive(Clone, Copy)]
+struct RayHit {
+    x: f32,
+    y: f32,
+    seg_idx: usize,
+}
+
+#[inline(always)]
+fn wrap_angle(mut a: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let two_pi = std::f32::consts::TAU;
+    while a >= pi {
+        a -= two_pi;
+    }
+    while a < -pi {
+        a += two_pi;
+    }
+    a
+}
+
+fn clip_segment_to_box(
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    let checks = [
+        (-dx, x1 - min_x),
+        (dx, max_x - x1),
+        (-dy, y1 - min_y),
+        (dy, max_y - y1),
+    ];
+
+    for &(p, q) in &checks {
+        if p.abs() < 1e-8 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
             }
         }
     }
-    true
+
+    let nx1 = x1 + t0 * dx;
+    let ny1 = y1 + t0 * dy;
+    let nx2 = x1 + t1 * dx;
+    let ny2 = y1 + t1 * dy;
+    if (nx2 - nx1).hypot(ny2 - ny1) < 1e-4 {
+        return None;
+    }
+    Some((nx1, ny1, nx2, ny2))
 }
 
 #[inline(always)]
-fn has_los_to_point(px: f32, py: f32, tx: f32, ty: f32, walls: &HashSet<(i32, i32)>) -> bool {
-    let dx = tx - px;
-    let dy = ty - py;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 0.3 {
-        return true;
+fn segment_proper_intersection(a: &Segment, b: &Segment) -> Option<(f32, f32)> {
+    let denom = a.dx * b.dy - a.dy * b.dx;
+    if denom.abs() < 1e-7 {
+        return None;
     }
-
-    let steps = (dist * 3.0).ceil() as i32;
-    let step_x = dx / (steps as f32);
-    let step_y = dy / (steps as f32);
-    let mut cx = px;
-    let mut cy = py;
-
-    for _ in 1..steps {
-        cx += step_x;
-        cy += step_y;
-        if walls.contains(&(cx.floor() as i32, cy.floor() as i32)) {
-            return false;
-        }
+    let rx = b.x1 - a.x1;
+    let ry = b.y1 - a.y1;
+    let t = (rx * b.dy - ry * b.dx) / denom;
+    let u = (rx * a.dy - ry * a.dx) / denom;
+    if t > 0.001 && t < 0.999 && u > 0.001 && u < 0.999 {
+        Some((a.x1 + t * a.dx, a.y1 + t * a.dy))
+    } else {
+        None
     }
-    true
 }
 
 #[inline(always)]
-fn is_horiz_segment_visible(px: f32, py: f32, x_start: i32, x_end: i32, face_y: f32, walls: &HashSet<(i32, i32)>) -> bool {
-    for tx in x_start..=x_end {
-        let txf = tx as f32;
-        if has_los_to_point(px, py, txf + 0.5, face_y, walls)
-            || has_los_to_point(px, py, txf + 0.08, face_y, walls)
-            || has_los_to_point(px, py, txf + 0.92, face_y, walls)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline(always)]
-fn is_vert_segment_visible(px: f32, py: f32, y_start: i32, y_end: i32, face_x: f32, walls: &HashSet<(i32, i32)>) -> bool {
-    for ty in y_start..=y_end {
-        let tyf = ty as f32;
-        if has_los_to_point(px, py, face_x, tyf + 0.5, walls)
-            || has_los_to_point(px, py, face_x, tyf + 0.08, walls)
-            || has_los_to_point(px, py, face_x, tyf + 0.92, walls)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline(always)]
-fn is_tree_point_visible(
-    px: f32, py: f32,
-    qx: f32, qy: f32,
-    walls: &HashSet<(i32, i32)>,
-    occluding_trees: &[(f32, f32)],
-) -> bool {
-    if !has_los_to_point(px, py, qx, qy, walls) {
-        return false;
-    }
-
-    let qdx = qx - px;
-    let qdy = qy - py;
-    let q_len_sq = qdx * qdx + qdy * qdy;
-    if q_len_sq < 0.001 {
-        return true;
-    }
-
-    const OCC_R_SQ: f32 = 0.29 * 0.29;
-    let max_dist_sq = OCC_R_SQ * q_len_sq;
-
-    for &(ax, ay) in occluding_trees {
-        let apx = ax - px;
-        let apy = ay - py;
-        let dot = apx * qdx + apy * qdy;
-        if dot > 0.0 && dot < q_len_sq {
-            let cross = apx * qdy - apy * qdx;
-            if cross * cross <= max_dist_sq {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[inline(always)]
-fn make_key(category: u32, x: u32, y: u32, part: u32) -> u32 {
-    (category * 600_000) + ((y * 256 + x) * 8) + part
-}
-
-#[inline(always)]
-fn make_box_key(box_id: u32, part: u32) -> u32 {
-    3_000_000 + (box_id * 32) + part
-}
-
-#[inline(always)]
-fn calc_tri_matrix(
-    ax: f32, ay: f32,
-    bx: f32, by: f32,
-    cx: f32, cy: f32,
-) -> [f32; 6] {
+fn calc_tri_matrix(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> [f32; 6] {
     let a = (bx - ax) / 32.0;
     let d = (by - ay) / 32.0;
     let b = (cx - ax) / 32.0;
@@ -325,484 +344,438 @@ fn calc_tri_matrix(
 }
 
 #[inline(always)]
-fn emit_quad(
-    emit: &mut impl FnMut(u32, i32, i32, [f32; 6]),
-    anchor_x: i32,
-    anchor_y: i32,
-    w1x: f32, w1y: f32,
-    w2x: f32, w2y: f32,
-    h1x: f32, h1y: f32,
-    h2x: f32, h2y: f32,
-    key1: u32,
-    key2: u32,
+fn push_tri(
+    out: &mut Vec<ByondValue>,
+    anchor_x: f32,
+    anchor_y: f32,
+    key: u32,
+    m: [f32; 6],
 ) {
-    const OVERLAP_PX: f32 = 2.0;
-
-    let t1_h2 = extend_point(w1x, w1y, h2x, h2y, OVERLAP_PX);
-    emit(key1, anchor_x, anchor_y, calc_tri_matrix(w1x, w1y, w2x, w2y, t1_h2.0, t1_h2.1));
-
-    let t2_h1 = extend_point(w1x, w1y, h1x, h1y, OVERLAP_PX);
-    emit(key2, anchor_x, anchor_y, calc_tri_matrix(w1x, w1y, h2x, h2y, t2_h1.0, t2_h1.1));
+    out.push(ByondValue::new_num(anchor_x));
+    out.push(ByondValue::new_num(anchor_y));
+    for val in m {
+        out.push(ByondValue::new_num(val));
+    }
+    out.push(ByondValue::new_num(key as f32));
 }
 
 #[inline(always)]
-fn render_shadow_box(
-    emit: &mut impl FnMut(u32, i32, i32, [f32; 6]),
-    px: f32, py: f32,
-    sbox: &ShadowBox,
+fn emit_wall_slice(
+    out: &mut Vec<ByondValue>,
+    next_key: &mut u32,
+    txf: f32,
+    tyf: f32,
+    kind: SegKind,
+    p1x: f32,
+    p1y: f32,
+    p2x: f32,
+    p2y: f32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
 ) {
-    let bx1 = sbox.x1;
-    let by1 = sbox.y1;
-    let bx2 = sbox.x2;
-    let by2 = sbox.y2;
+    let af_x = txf;
+    let af_y = tyf;
 
-    let width = (bx2 - bx1).max(0.001);
-    let height = (by2 - by1).max(0.001);
-
-    let anchor_x = bx1.floor() as i32;
-    let anchor_y = by1.floor() as i32;
-    let txf = anchor_x as f32;
-    let tyf = anchor_y as f32;
-
-    let bid = sbox.id;
-
-    if py < by1 {
-        let dy = (by1 - py).max(0.001);
-        let t = (height / dy).min(MAX_RAY_TILES);
-
-        let x_exit_l = bx1 + (bx1 - px) * t;
-        let x_exit_r = bx2 + (bx2 - px) * t;
-
-        let r1 = project_ray_solid(bx1, by1, px, py);
-        let r2 = project_ray_solid(bx2, by1, px, py);
-
-        emit_quad(emit, anchor_x, anchor_y,
-            (x_exit_l - txf) * 32.0, (by2 - tyf) * 32.0,
-            (x_exit_r - txf) * 32.0, (by2 - tyf) * 32.0,
-            (r1.0 - txf) * 32.0, (r1.1 - tyf) * 32.0,
-            (r2.0 - txf) * 32.0, (r2.1 - tyf) * 32.0,
-            make_box_key(bid, 1), make_box_key(bid, 2));
-
-        if x_exit_l < bx1 {
-            emit(make_box_key(bid, 3), anchor_x, anchor_y, calc_tri_matrix(
-                (bx1 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (x_exit_l - txf) * 32.0, (by2 - tyf) * 32.0));
+    let (ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, span_px) = match kind {
+        SegKind::WallSouth => {
+            let x_a = p1x.min(p2x);
+            let x_b = p1x.max(p2x);
+            if x_b - x_a < 0.02 { return; }
+            let y_in = (p1y + WALL_INSET_DEPTH).min(max_y);
+            if y_in - p1y < 0.05 { return; }
+            (x_a, p1y, x_b, p1y, x_a, y_in, x_b, y_in, (x_b - x_a) * 32.0)
         }
-
-        if x_exit_r > bx2 {
-            emit(make_box_key(bid, 4), anchor_x, anchor_y, calc_tri_matrix(
-                (bx2 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (x_exit_r - txf) * 32.0, (by2 - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (by2 - tyf) * 32.0));
+        SegKind::WallNorth => {
+            let x_a = p1x.min(p2x);
+            let x_b = p1x.max(p2x);
+            if x_b - x_a < 0.02 { return; }
+            let y_in = (p1y - WALL_INSET_DEPTH).max(min_y);
+            if p1y - y_in < 0.05 { return; }
+            (x_a, y_in, x_b, y_in, x_a, p1y, x_b, p1y, (x_b - x_a) * 32.0)
         }
-    }
-
-    if py > by2 {
-        let dy = (py - by2).max(0.001);
-        let t = (height / dy).min(MAX_RAY_TILES);
-
-        let x_exit_r = bx2 + (bx2 - px) * t;
-        let x_exit_l = bx1 + (bx1 - px) * t;
-
-        let r2 = project_ray_solid(bx2, by2, px, py);
-        let r1 = project_ray_solid(bx1, by2, px, py);
-
-        emit_quad(emit, anchor_x, anchor_y,
-            (x_exit_r - txf) * 32.0, (by1 - tyf) * 32.0,
-            (x_exit_l - txf) * 32.0, (by1 - tyf) * 32.0,
-            (r2.0 - txf) * 32.0, (r2.1 - tyf) * 32.0,
-            (r1.0 - txf) * 32.0, (r1.1 - tyf) * 32.0,
-            make_box_key(bid, 5), make_box_key(bid, 6));
-
-        if x_exit_r > bx2 {
-            emit(make_box_key(bid, 7), anchor_x, anchor_y, calc_tri_matrix(
-                (bx2 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (x_exit_r - txf) * 32.0, (by1 - tyf) * 32.0));
+        SegKind::WallWest => {
+            let y_a = p1y.min(p2y);
+            let y_b = p1y.max(p2y);
+            if y_b - y_a < 0.02 { return; }
+            let x_in = (p1x + WALL_INSET_DEPTH).min(max_x);
+            if x_in - p1x < 0.05 { return; }
+            (p1x, y_a, x_in, y_a, p1x, y_b, x_in, y_b, (y_b - y_a) * 32.0)
         }
-
-        if x_exit_l < bx1 {
-            emit(make_box_key(bid, 8), anchor_x, anchor_y, calc_tri_matrix(
-                (bx1 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (x_exit_l - txf) * 32.0, (by1 - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (by1 - tyf) * 32.0));
+        SegKind::WallEast => {
+            let y_a = p1y.min(p2y);
+            let y_b = p1y.max(p2y);
+            if y_b - y_a < 0.02 { return; }
+            let x_in = (p1x - WALL_INSET_DEPTH).max(min_x);
+            if p1x - x_in < 0.05 { return; }
+            (x_in, y_a, p1x, y_a, x_in, y_b, p1x, y_b, (y_b - y_a) * 32.0)
         }
-    }
+        _ => return,
+    };
 
-    if px < bx1 {
-        let dx = (bx1 - px).max(0.001);
-        let t = (width / dx).min(MAX_RAY_TILES);
+    let w1x = (ax1 - txf) * 32.0;
+    let w1y = (ay1 - tyf) * 32.0;
+    let w2x = (ax2 - txf) * 32.0;
+    let w2y = (ay2 - tyf) * 32.0;
+    let h1x = (bx1 - txf) * 32.0;
+    let h1y = (by1 - tyf) * 32.0;
+    let h2x = (bx2 - txf) * 32.0;
+    let h2y = (by2 - tyf) * 32.0;
 
-        let y_exit_top = by2 + (by2 - py) * t;
-        let y_exit_bot = by1 + (by1 - py) * t;
+    let dx = h1x - w2x;
+    let dy = h1y - w2y;
+    let dlen = (dx * dx + dy * dy).sqrt();
+    let ov_dist = 0.5_f32.min(span_px * 0.2);
+    let (ov_x, ov_y) = if dlen > 0.001 {
+        (dx / dlen * ov_dist, dy / dlen * ov_dist)
+    } else {
+        (0.0, 0.0)
+    };
 
-        let r1 = project_ray_solid(bx1, by2, px, py);
-        let r2 = project_ray_solid(bx1, by1, px, py);
+    *next_key += 1;
+    push_tri(
+        out,
+        af_x,
+        af_y,
+        *next_key,
+        calc_tri_matrix(w1x, w1y, w2x, w2y, h2x + ov_x, h2y + ov_y),
+    );
 
-        emit_quad(emit, anchor_x, anchor_y,
-            (bx2 - txf) * 32.0, (y_exit_top - tyf) * 32.0,
-            (bx2 - txf) * 32.0, (y_exit_bot - tyf) * 32.0,
-            (r1.0 - txf) * 32.0, (r1.1 - tyf) * 32.0,
-            (r2.0 - txf) * 32.0, (r2.1 - tyf) * 32.0,
-            make_box_key(bid, 9), make_box_key(bid, 10));
+    *next_key += 1;
+    push_tri(
+        out,
+        af_x,
+        af_y,
+        *next_key,
+        calc_tri_matrix(w1x, w1y, h2x, h2y, h1x - ov_x, h1y - ov_y),
+    );
+}
 
-        if y_exit_top > by2 {
-            emit(make_box_key(bid, 11), anchor_x, anchor_y, calc_tri_matrix(
-                (bx1 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (y_exit_top - tyf) * 32.0));
-        }
-
-        if y_exit_bot < by1 {
-            emit(make_box_key(bid, 12), anchor_x, anchor_y, calc_tri_matrix(
-                (bx1 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (y_exit_bot - tyf) * 32.0,
-                (bx2 - txf) * 32.0, (by1 - tyf) * 32.0));
-        }
-    }
-
-    if px > bx2 {
-        let dx = (px - bx2).max(0.001);
-        let t = (width / dx).min(MAX_RAY_TILES);
-
-        let y_exit_bot = by1 + (by1 - py) * t;
-        let y_exit_top = by2 + (by2 - py) * t;
-
-        let r2 = project_ray_solid(bx2, by1, px, py);
-        let r1 = project_ray_solid(bx2, by2, px, py);
-
-        emit_quad(emit, anchor_x, anchor_y,
-            (bx1 - txf) * 32.0, (y_exit_bot - tyf) * 32.0,
-            (bx1 - txf) * 32.0, (y_exit_top - tyf) * 32.0,
-            (r2.0 - txf) * 32.0, (r2.1 - tyf) * 32.0,
-            (r1.0 - txf) * 32.0, (r1.1 - tyf) * 32.0,
-            make_box_key(bid, 13), make_box_key(bid, 14));
-
-        if y_exit_bot < by1 {
-            emit(make_box_key(bid, 15), anchor_x, anchor_y, calc_tri_matrix(
-                (bx2 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (by1 - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (y_exit_bot - tyf) * 32.0));
-        }
-
-        if y_exit_top > by2 {
-            emit(make_box_key(bid, 16), anchor_x, anchor_y, calc_tri_matrix(
-                (bx2 - txf) * 32.0, (by2 - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (y_exit_top - tyf) * 32.0,
-                (bx1 - txf) * 32.0, (by2 - tyf) * 32.0));
-        }
+#[inline(always)]
+fn add_clipped_segment(
+    segs: &mut Vec<Segment>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    kind: SegKind,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) {
+    if let Some((cx1, cy1, cx2, cy2)) = clip_segment_to_box(x1, y1, x2, y2, min_x, min_y, max_x, max_y) {
+        segs.push(Segment {
+            x1: cx1,
+            y1: cy1,
+            x2: cx2,
+            y2: cy2,
+            dx: cx2 - cx1,
+            dy: cy2 - cy1,
+            kind,
+        });
     }
 }
 
-fn emit_frame_geometry(
+fn build_visibility_polygon(
+    anchor_x: i32,
+    anchor_y: i32,
     px: f32,
     py: f32,
     radius: f32,
-    walls: &HashSet<(i32, i32)>,
-    trees_raw: &[(i32, i32, f32, f32)],
+    grid: &LocalGrid,
     nearby_boxes: &[ShadowBox],
-    emit: &mut impl FnMut(u32, i32, i32, [f32; 6]),
+    out: &mut Vec<ByondValue>,
 ) {
-    let mut trees: Vec<(i32, i32, f32, f32, f32)> = Vec::with_capacity(trees_raw.len());
-    for &(tx, ty, cx, cy) in trees_raw {
-        let vx = cx - px;
-        let vy = cy - py;
-        let dist_sq = vx * vx + vy * vy;
-        if dist_sq > 0.35 * 0.35 {
-            trees.push((tx, ty, cx, cy, dist_sq));
-        }
-    }
+    let min_x = px - radius;
+    let min_y = py - radius;
+    let max_x = px + radius;
+    let max_y = py + radius;
 
-    trees.sort_unstable_by(|a, b| a.4.total_cmp(&b.4));
-    let mut occluding_trees: Vec<(f32, f32)> = Vec::with_capacity(trees.len());
+    let txf = anchor_x as f32;
+    let tyf_anchor = anchor_y as f32;
 
-    for &(tx, ty, cx, cy, dist_sq) in &trees {
-        let r = 0.35;
-        let vx = cx - px;
-        let vy = cy - py;
-        let dist = dist_sq.sqrt();
-        let ux_dir = vx / dist;
-        let uy_dir = vy / dist;
-        let nx = -uy_dir;
-        let ny = ux_dir;
+    let mut segs: Vec<Segment> = Vec::with_capacity(128);
 
-        let t1_x = cx + nx * r + ux_dir * (r * 0.2);
-        let t1_y = cy + ny * r + uy_dir * (r * 0.2);
-        let t2_x = cx - nx * r + ux_dir * (r * 0.2);
-        let t2_y = cy - ny * r + uy_dir * (r * 0.2);
+    segs.push(Segment { x1: min_x, y1: min_y, x2: max_x, y2: min_y, dx: max_x - min_x, dy: 0.0, kind: SegKind::Bound });
+    segs.push(Segment { x1: max_x, y1: min_y, x2: max_x, y2: max_y, dx: 0.0, dy: max_y - min_y, kind: SegKind::Bound });
+    segs.push(Segment { x1: max_x, y1: max_y, x2: min_x, y2: max_y, dx: min_x - max_x, dy: 0.0, kind: SegKind::Bound });
+    segs.push(Segment { x1: min_x, y1: max_y, x2: min_x, y2: min_y, dx: 0.0, dy: min_y - max_y, kind: SegKind::Bound });
 
-        let visible = is_tree_point_visible(px, py, cx, cy, walls, &occluding_trees)
-            || is_tree_point_visible(px, py, t1_x, t1_y, walls, &occluding_trees)
-            || is_tree_point_visible(px, py, t2_x, t2_y, walls, &occluding_trees);
+    for ty in grid.min_y..=grid.max_y {
+        let tyf = ty as f32;
+        let tyf1 = tyf + 1.0;
 
-        if visible {
-            let r1 = project_ray_solid(t1_x, t1_y, px, py);
-            let r2 = project_ray_solid(t2_x, t2_y, px, py);
+        for tx in grid.min_x..=grid.max_x {
+            let cell = grid.get(tx, ty);
+            if cell == 1 {
+                let txf_w = tx as f32;
+                let txf1_w = txf_w + 1.0;
 
-            let txf = tx as f32;
-            let tyf = ty as f32;
-            let ux = tx as u32;
-            let uy = ty as u32;
+                if py < tyf && tyf < max_y - 1e-4 && tyf > min_y + 1e-4 && !grid.is_wall(tx, ty - 1) {
+                    let prev = grid.is_wall(tx - 1, ty) && !grid.is_wall(tx - 1, ty - 1);
+                    if !prev {
+                        let mut x2 = tx;
+                        while x2 < grid.max_x && grid.is_wall(x2 + 1, ty) && !grid.is_wall(x2 + 1, ty - 1) {
+                            x2 += 1;
+                        }
+                        add_clipped_segment(&mut segs, txf_w, tyf, (x2 + 1) as f32, tyf, SegKind::WallSouth, min_x, min_y, max_x, max_y);
+                    }
+                }
 
-            emit_quad(emit, tx, ty,
-                (t1_x - txf) * 32.0, (t1_y - tyf) * 32.0,
-                (t2_x - txf) * 32.0, (t2_y - tyf) * 32.0,
-                (r1.0 - txf) * 32.0, (r1.1 - tyf) * 32.0,
-                (r2.0 - txf) * 32.0, (r2.1 - tyf) * 32.0,
-                make_key(4, ux, uy, 1), make_key(4, ux, uy, 2));
+                if py > tyf1 && tyf1 > min_y + 1e-4 && tyf1 < max_y - 1e-4 && !grid.is_wall(tx, ty + 1) {
+                    let prev = grid.is_wall(tx - 1, ty) && !grid.is_wall(tx - 1, ty + 1);
+                    if !prev {
+                        let mut x2 = tx;
+                        while x2 < grid.max_x && grid.is_wall(x2 + 1, ty) && !grid.is_wall(x2 + 1, ty + 1) {
+                            x2 += 1;
+                        }
+                        add_clipped_segment(&mut segs, txf_w, tyf1, (x2 + 1) as f32, tyf1, SegKind::WallNorth, min_x, min_y, max_x, max_y);
+                    }
+                }
 
-            occluding_trees.push((cx, cy));
+                if px < txf_w && txf_w < max_x - 1e-4 && txf_w > min_x + 1e-4 && !grid.is_wall(tx - 1, ty) {
+                    let prev = grid.is_wall(tx, ty - 1) && !grid.is_wall(tx - 1, ty - 1);
+                    if !prev {
+                        let mut y2 = ty;
+                        while y2 < grid.max_y && grid.is_wall(tx, y2 + 1) && !grid.is_wall(tx - 1, y2 + 1) {
+                            y2 += 1;
+                        }
+                        add_clipped_segment(&mut segs, txf_w, tyf, txf_w, (y2 + 1) as f32, SegKind::WallWest, min_x, min_y, max_x, max_y);
+                    }
+                }
+
+                if px > txf1_w && txf1_w > min_x + 1e-4 && txf1_w < max_x - 1e-4 && !grid.is_wall(tx + 1, ty) {
+                    let prev = grid.is_wall(tx, ty - 1) && !grid.is_wall(tx + 1, ty - 1);
+                    if !prev {
+                        let mut y2 = ty;
+                        while y2 < grid.max_y && grid.is_wall(tx, y2 + 1) && !grid.is_wall(tx + 1, y2 + 1) {
+                            y2 += 1;
+                        }
+                        add_clipped_segment(&mut segs, txf1_w, tyf, txf1_w, (y2 + 1) as f32, SegKind::WallEast, min_x, min_y, max_x, max_y);
+                    }
+                }
+            } else if cell == 2 {
+                let cx = tx as f32 + 0.5;
+                let cy = tyf + 0.5;
+                let vx = cx - px;
+                let vy = cy - py;
+                let dist_sq = vx * vx + vy * vy;
+                let r = 0.35_f32;
+                if dist_sq > r * r {
+                    let dist = dist_sq.sqrt();
+                    let ux = vx / dist;
+                    let uy = vy / dist;
+                    let nx = -uy;
+                    let ny = ux;
+                    let offset = r * 0.25;
+                    let t1x = cx + nx * r + ux * offset;
+                    let t1y = cy + ny * r + uy * offset;
+                    let t2x = cx - nx * r + ux * offset;
+                    let t2y = cy - ny * r + uy * offset;
+                    add_clipped_segment(&mut segs, t1x, t1y, t2x, t2y, SegKind::Tree, min_x, min_y, max_x, max_y);
+                }
+            }
         }
     }
 
     for sbox in nearby_boxes {
-        let in_view_x = sbox.x2 >= (px - radius) && sbox.x1 <= (px + radius);
-        let in_view_y = sbox.y2 >= (py - radius) && sbox.y1 <= (py + radius);
+        let inside = px >= sbox.x1 && px <= sbox.x2 && py >= sbox.y1 && py <= sbox.y2;
+        if inside {
+            continue;
+        }
+        if py < sbox.y1 && sbox.y1 < max_y - 1e-4 && sbox.y1 > min_y + 1e-4 {
+            add_clipped_segment(&mut segs, sbox.x1, sbox.y1, sbox.x2, sbox.y1, SegKind::Box, min_x, min_y, max_x, max_y);
+        }
+        if py > sbox.y2 && sbox.y2 > min_y + 1e-4 && sbox.y2 < max_y - 1e-4 {
+            add_clipped_segment(&mut segs, sbox.x1, sbox.y2, sbox.x2, sbox.y2, SegKind::Box, min_x, min_y, max_x, max_y);
+        }
+        if px < sbox.x1 && sbox.x1 < max_x - 1e-4 && sbox.x1 > min_x + 1e-4 {
+            add_clipped_segment(&mut segs, sbox.x1, sbox.y1, sbox.x1, sbox.y2, SegKind::Box, min_x, min_y, max_x, max_y);
+        }
+        if px > sbox.x2 && sbox.x2 > min_x + 1e-4 && sbox.x2 < max_x - 1e-4 {
+            add_clipped_segment(&mut segs, sbox.x2, sbox.y1, sbox.x2, sbox.y2, SegKind::Box, min_x, min_y, max_x, max_y);
+        }
+    }
 
-        if in_view_x && in_view_y {
-            let obj_tx = sbox.x1.floor() as i32;
-            let obj_ty = sbox.y1.floor() as i32;
+    let mut angles: Vec<f32> = Vec::with_capacity(segs.len() * 6);
+    let push_point_angles = |angles: &mut Vec<f32>, vx: f32, vy: f32| {
+        let dx = vx - px;
+        let dy = vy - py;
+        if dx * dx + dy * dy < 1e-6 {
+            return;
+        }
+        let a = dy.atan2(dx);
+        angles.push(wrap_angle(a - RAY_EPS));
+        angles.push(wrap_angle(a));
+        angles.push(wrap_angle(a + RAY_EPS));
+    };
 
-            if has_los_to_turf(px, py, obj_tx, obj_ty, walls) {
-                render_shadow_box(emit, px, py, sbox);
+    for i in 0..segs.len() {
+        let s = &segs[i];
+        push_point_angles(&mut angles, s.x1, s.y1);
+        push_point_angles(&mut angles, s.x2, s.y2);
+
+        if s.kind == SegKind::Tree || s.kind == SegKind::Box {
+            for j in 4..segs.len() {
+                if i == j {
+                    continue;
+                }
+                if (segs[j].kind == SegKind::Tree || segs[j].kind == SegKind::Box) && j < i {
+                    continue;
+                }
+                if let Some((ix, iy)) = segment_proper_intersection(s, &segs[j]) {
+                    push_point_angles(&mut angles, ix, iy);
+                }
             }
         }
     }
 
-    for &(tx, ty) in walls {
-        let txf = tx as f32;
-        let tyf = ty as f32;
-        let ux = tx as u32;
-        let uy = ty as u32;
+    angles.sort_unstable_by(|a, b| a.total_cmp(b));
 
-        let open_s = !walls.contains(&(tx, ty - 1));
-        if open_s && py < tyf {
-            let prev_has_s = walls.contains(&(tx - 1, ty)) && !walls.contains(&(tx - 1, ty - 1));
-            if !prev_has_s {
-                let mut x2 = tx;
-                while walls.contains(&(x2 + 1, ty)) && !walls.contains(&(x2 + 1, ty - 1)) {
-                    x2 += 1;
-                }
-
-                if is_horiz_segment_visible(px, py, tx, x2, tyf - 0.05, walls) {
-                    let left_x = tx;
-                    let right_x = x2 + 1;
-                    let left_xf = left_x as f32;
-                    let right_xf = right_x as f32;
-
-                    let dy = (tyf - py).max(0.001);
-                    let t = (1.0 / dy).min(MAX_RAY_TILES);
-
-                    let mut x_exit_l = left_xf + (left_xf - px) * t;
-                    let mut x_exit_r = right_xf + (right_xf - px) * t;
-                    if walls.contains(&(left_x - 1, ty)) { x_exit_l -= 0.02; }
-                    if walls.contains(&(x2 + 1, ty)) { x_exit_r += 0.02; }
-
-                    let hit_left = project_ray_solid(left_xf, tyf, px, py);
-                    let hit_right = project_ray_solid(right_xf, tyf, px, py);
-
-                    emit_quad(emit, tx, ty,
-                        (x_exit_l - txf) * 32.0, 32.0,
-                        (x_exit_r - txf) * 32.0, 32.0,
-                        (hit_left.0 - txf) * 32.0, (hit_left.1 - tyf) * 32.0,
-                        (hit_right.0 - txf) * 32.0, (hit_right.1 - tyf) * 32.0,
-                        make_key(0, left_x as u32, uy, 1), make_key(0, left_x as u32, uy, 2));
-
-                    if (left_xf - x_exit_l) * 32.0 > 0.7 {
-                        emit(make_key(0, left_x as u32, uy, 3), tx, ty, calc_tri_matrix(
-                            (left_xf - txf) * 32.0, 0.0,
-                            (left_xf - txf) * 32.0, 32.0,
-                            (x_exit_l - txf) * 32.0, 32.0));
-                    }
-
-                    if (x_exit_r - right_xf) * 32.0 > 0.7 {
-                        emit(make_key(0, left_x as u32, uy, 4), tx, ty, calc_tri_matrix(
-                            (right_xf - txf) * 32.0, 0.0,
-                            (x_exit_r - txf) * 32.0, 32.0,
-                            (right_xf - txf) * 32.0, 32.0));
-                    }
-                }
+    let mut unique_angles: Vec<f32> = Vec::with_capacity(angles.len());
+    for a in angles {
+        if let Some(&last) = unique_angles.last() {
+            if (a - last).abs() < 1e-6 {
+                continue;
             }
         }
-
-        let open_n = !walls.contains(&(tx, ty + 1));
-        let tyf_plus_1 = tyf + 1.0;
-        if open_n && py > tyf_plus_1 {
-            let prev_has_n = walls.contains(&(tx - 1, ty)) && !walls.contains(&(tx - 1, ty + 1));
-            if !prev_has_n {
-                let mut x2 = tx;
-                while walls.contains(&(x2 + 1, ty)) && !walls.contains(&(x2 + 1, ty + 1)) {
-                    x2 += 1;
-                }
-
-                if is_horiz_segment_visible(px, py, tx, x2, tyf_plus_1 + 0.05, walls) {
-                    let left_x = tx;
-                    let right_x = x2 + 1;
-                    let left_xf = left_x as f32;
-                    let right_xf = right_x as f32;
-
-                    let dy = (py - tyf_plus_1).max(0.001);
-                    let t = (1.0 / dy).min(MAX_RAY_TILES);
-
-                    let mut x_exit_r = right_xf + (right_xf - px) * t;
-                    let mut x_exit_l = left_xf + (left_xf - px) * t;
-                    if walls.contains(&(left_x - 1, ty)) { x_exit_l -= 0.02; }
-                    if walls.contains(&(x2 + 1, ty)) { x_exit_r += 0.02; }
-
-                    let hit_right = project_ray_solid(right_xf, tyf_plus_1, px, py);
-                    let hit_left = project_ray_solid(left_xf, tyf_plus_1, px, py);
-
-                    emit_quad(emit, tx, ty,
-                        (x_exit_r - txf) * 32.0, 0.0,
-                        (x_exit_l - txf) * 32.0, 0.0,
-                        (hit_right.0 - txf) * 32.0, (hit_right.1 - tyf) * 32.0,
-                        (hit_left.0 - txf) * 32.0, (hit_left.1 - tyf) * 32.0,
-                        make_key(1, left_x as u32, uy, 1), make_key(1, left_x as u32, uy, 2));
-
-                    if (x_exit_r - right_xf) * 32.0 > 0.7 {
-                        emit(make_key(1, left_x as u32, uy, 3), tx, ty, calc_tri_matrix(
-                            (right_xf - txf) * 32.0, 32.0,
-                            (right_xf - txf) * 32.0, 0.0,
-                            (x_exit_r - txf) * 32.0, 0.0));
-                    }
-
-                    if (left_xf - x_exit_l) * 32.0 > 0.7 {
-                        emit(make_key(1, left_x as u32, uy, 4), tx, ty, calc_tri_matrix(
-                            (left_xf - txf) * 32.0, 32.0,
-                            (x_exit_l - txf) * 32.0, 0.0,
-                            (left_xf - txf) * 32.0, 0.0));
-                    }
-                }
-            }
-        }
-
-        let open_w = !walls.contains(&(tx - 1, ty));
-        if open_w && px < txf {
-            let prev_has_w = walls.contains(&(tx, ty - 1)) && !walls.contains(&(tx - 1, ty - 1));
-            if !prev_has_w {
-                let mut y2 = ty;
-                while walls.contains(&(tx, y2 + 1)) && !walls.contains(&(tx - 1, y2 + 1)) {
-                    y2 += 1;
-                }
-
-                if is_vert_segment_visible(px, py, ty, y2, txf - 0.05, walls) {
-                    let bot_y = ty;
-                    let top_y = y2 + 1;
-                    let bot_yf = bot_y as f32;
-                    let top_yf = top_y as f32;
-
-                    let dx = (txf - px).max(0.001);
-                    let t = (1.0 / dx).min(MAX_RAY_TILES);
-
-                    let mut y_exit_top = top_yf + (top_yf - py) * t;
-                    let mut y_exit_bot = bot_yf + (bot_yf - py) * t;
-                    if walls.contains(&(tx, y2 + 1)) { y_exit_top += 0.02; }
-                    if walls.contains(&(tx, bot_y - 1)) { y_exit_bot -= 0.02; }
-
-                    let hit_top = project_ray_solid(txf, top_yf, px, py);
-                    let hit_bot = project_ray_solid(txf, bot_yf, px, py);
-
-                    emit_quad(emit, tx, ty,
-                        32.0, (y_exit_top - tyf) * 32.0,
-                        32.0, (y_exit_bot - tyf) * 32.0,
-                        (hit_top.0 - txf) * 32.0, (hit_top.1 - tyf) * 32.0,
-                        (hit_bot.0 - txf) * 32.0, (hit_bot.1 - tyf) * 32.0,
-                        make_key(2, ux, bot_y as u32, 1), make_key(2, ux, bot_y as u32, 2));
-
-                    if (y_exit_top - top_yf) * 32.0 > 0.7 {
-                        emit(make_key(2, ux, bot_y as u32, 3), tx, ty, calc_tri_matrix(
-                            0.0, (top_yf - tyf) * 32.0,
-                            32.0, (y_exit_top - tyf) * 32.0,
-                            32.0, (top_yf - tyf) * 32.0));
-                    }
-
-                    if (bot_yf - y_exit_bot) * 32.0 > 0.7 {
-                        emit(make_key(2, ux, bot_y as u32, 4), tx, ty, calc_tri_matrix(
-                            0.0, (bot_yf - tyf) * 32.0,
-                            32.0, (bot_yf - tyf) * 32.0,
-                            32.0, (y_exit_bot - tyf) * 32.0));
-                    }
-                }
-            }
-        }
-
-        let open_e = !walls.contains(&(tx + 1, ty));
-        let txf_plus_1 = txf + 1.0;
-        if open_e && px > txf_plus_1 {
-            let prev_has_e = walls.contains(&(tx, ty - 1)) && !walls.contains(&(tx + 1, ty - 1));
-            if !prev_has_e {
-                let mut y2 = ty;
-                while walls.contains(&(tx, y2 + 1)) && !walls.contains(&(tx + 1, y2 + 1)) {
-                    y2 += 1;
-                }
-
-                if is_vert_segment_visible(px, py, ty, y2, txf_plus_1 + 0.05, walls) {
-                    let bot_y = ty;
-                    let top_y = y2 + 1;
-                    let bot_yf = bot_y as f32;
-                    let top_yf = top_y as f32;
-
-                    let dx = (px - txf_plus_1).max(0.001);
-                    let t = (1.0 / dx).min(MAX_RAY_TILES);
-
-                    let mut y_exit_bot = bot_yf + (bot_yf - py) * t;
-                    let mut y_exit_top = top_yf + (top_yf - py) * t;
-                    if walls.contains(&(tx, y2 + 1)) { y_exit_top += 0.02; }
-                    if walls.contains(&(tx, bot_y - 1)) { y_exit_bot -= 0.02; }
-
-                    let hit_bot = project_ray_solid(txf_plus_1, bot_yf, px, py);
-                    let hit_top = project_ray_solid(txf_plus_1, top_yf, px, py);
-
-                    emit_quad(emit, tx, ty,
-                        0.0, (y_exit_bot - tyf) * 32.0,
-                        0.0, (y_exit_top - tyf) * 32.0,
-                        (hit_bot.0 - txf) * 32.0, (hit_bot.1 - tyf) * 32.0,
-                        (hit_top.0 - txf) * 32.0, (hit_top.1 - tyf) * 32.0,
-                        make_key(3, ux, bot_y as u32, 1), make_key(3, ux, bot_y as u32, 2));
-
-                    if (bot_yf - y_exit_bot) * 32.0 > 0.7 {
-                        emit(make_key(3, ux, bot_y as u32, 3), tx, ty, calc_tri_matrix(
-                            32.0, (bot_yf - tyf) * 32.0,
-                            0.0, (y_exit_bot - tyf) * 32.0,
-                            0.0, (bot_yf - tyf) * 32.0));
-                    }
-
-                    if (y_exit_top - top_yf) * 32.0 > 0.7 {
-                        emit(make_key(3, ux, bot_y as u32, 4), tx, ty, calc_tri_matrix(
-                            32.0, (top_yf - tyf) * 32.0,
-                            0.0, (top_yf - tyf) * 32.0,
-                            0.0, (y_exit_top - tyf) * 32.0));
-                    }
-                }
-            }
+        unique_angles.push(a);
+    }
+    if unique_angles.len() > 2 {
+        let wrap_diff = (unique_angles[0] + std::f32::consts::TAU) - unique_angles[unique_angles.len() - 1];
+        if wrap_diff < 1e-6 {
+            unique_angles.pop();
         }
     }
-}
 
-struct TriFrames {
-    key: u32,
-    anchor_x: i32,
-    anchor_y: i32,
-    mask: u8,
-    mats: [[f32; 6]; 4],
+    if unique_angles.len() < 3 {
+        return;
+    }
+
+    let mut hits: Vec<RayHit> = Vec::with_capacity(unique_angles.len());
+    for &angle in &unique_angles {
+        let (ry, rx) = angle.sin_cos();
+        let mut best_t = f32::INFINITY;
+        let mut best_x = px;
+        let mut best_y = py;
+        let mut best_seg = 0usize;
+
+        for (idx, s) in segs.iter().enumerate() {
+            let denom = rx * s.dy - ry * s.dx;
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let dx = s.x1 - px;
+            let dy = s.y1 - py;
+            let t = (dx * s.dy - dy * s.dx) / denom;
+            if t <= 1e-5 || t >= best_t {
+                continue;
+            }
+            let u = (dx * ry - dy * rx) / denom;
+            if u >= -1e-7 && u <= 1.0 + 1e-7 {
+                let uc = u.clamp(0.0, 1.0);
+                best_t = t;
+                best_x = s.x1 + uc * s.dx;
+                best_y = s.y1 + uc * s.dy;
+                best_seg = idx;
+            }
+        }
+
+        if best_t.is_finite() {
+            hits.push(RayHit {
+                x: best_x,
+                y: best_y,
+                seg_idx: best_seg,
+            });
+        }
+    }
+
+    if hits.len() < 3 {
+        return;
+    }
+
+    let p_px = (px - txf) * 32.0;
+    let p_py = (py - tyf_anchor) * 32.0;
+    let af_x = txf;
+    let af_y = tyf_anchor;
+
+    let mut next_key: u32 = 0;
+    let mut active_wall: Option<(usize, f32, f32, f32, f32)> = None;
+
+    let n = hits.len();
+    for i in 0..n {
+        let h1 = hits[i];
+        let h2 = hits[(i + 1) % n];
+
+        let h1_px = (h1.x - txf) * 32.0;
+        let h1_py = (h1.y - tyf_anchor) * 32.0;
+        let h2_px = (h2.x - txf) * 32.0;
+        let h2_py = (h2.y - tyf_anchor) * 32.0;
+
+        let cross = (h1_px - p_px) * (h2_py - p_py) - (h1_py - p_py) * (h2_px - p_px);
+        if cross > 1e-3 {
+            let vx = h2_px - p_px;
+            let vy = h2_py - p_py;
+            let vlen = (vx * vx + vy * vy).sqrt();
+            let (h2x_ext, h2y_ext) = if vlen > 1.0 {
+                (h2_px - (vy / vlen) * 0.4, h2_py + (vx / vlen) * 0.4)
+            } else {
+                (h2_px, h2_py)
+            };
+
+            next_key += 1;
+            push_tri(
+                out,
+                af_x,
+                af_y,
+                next_key,
+                calc_tri_matrix(p_px, p_py, h1_px, h1_py, h2x_ext, h2y_ext),
+            );
+        }
+
+        let same_wall = h1.seg_idx == h2.seg_idx
+            && matches!(
+                segs[h1.seg_idx].kind,
+                SegKind::WallSouth | SegKind::WallNorth | SegKind::WallWest | SegKind::WallEast
+            );
+
+        if same_wall {
+            if let Some((w_seg, s_x, s_y, e_x, e_y)) = active_wall {
+                if w_seg == h1.seg_idx && (e_x - h1.x).abs() < 1e-3 && (e_y - h1.y).abs() < 1e-3 {
+                    active_wall = Some((w_seg, s_x, s_y, h2.x, h2.y));
+                } else {
+                    emit_wall_slice(out, &mut next_key, txf, tyf_anchor, segs[w_seg].kind, s_x, s_y, e_x, e_y, min_x, min_y, max_x, max_y);
+                    active_wall = Some((h1.seg_idx, h1.x, h1.y, h2.x, h2.y));
+                }
+            } else {
+                active_wall = Some((h1.seg_idx, h1.x, h1.y, h2.x, h2.y));
+            }
+        } else if let Some((w_seg, s_x, s_y, e_x, e_y)) = active_wall.take() {
+            emit_wall_slice(out, &mut next_key, txf, tyf_anchor, segs[w_seg].kind, s_x, s_y, e_x, e_y, min_x, min_y, max_x, max_y);
+        }
+    }
+
+    if let Some((w_seg, s_x, s_y, e_x, e_y)) = active_wall {
+        emit_wall_slice(out, &mut next_key, txf, tyf_anchor, segs[w_seg].kind, s_x, s_y, e_x, e_y, min_x, min_y, max_x, max_y);
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calculate_shadows_step(argc: u32, argv: *const CByondValue) -> CByondValue {
     let result = std::panic::catch_unwind(|| {
-        if argc < 7 || argv.is_null() {
+        if argc < 6 || argv.is_null() {
             return ByondValue::null();
         }
 
         let args = unsafe { std::slice::from_raw_parts(argv, argc as usize) };
-        let start_px: f32 = ByondValue(args[0]).get_number().unwrap_or(0.0);
-        let start_py: f32 = ByondValue(args[1]).get_number().unwrap_or(0.0);
-        let end_px: f32 = ByondValue(args[2]).get_number().unwrap_or(0.0);
-        let end_py: f32 = ByondValue(args[3]).get_number().unwrap_or(0.0);
+        let px: f32 = ByondValue(args[2]).get_number().unwrap_or(0.0);
+        let py: f32 = ByondValue(args[3]).get_number().unwrap_or(0.0);
+        let anchor_x: i32 = ByondValue(args[0]).get_number().unwrap_or(px).floor() as i32;
+        let anchor_y: i32 = ByondValue(args[1]).get_number().unwrap_or(py).floor() as i32;
         let pz: i32 = ByondValue(args[4]).get_number().unwrap_or(1.0) as i32;
-        let radius: f32 = ByondValue(args[5]).get_number().unwrap_or(8.0);
-        let num_frames: i32 = ByondValue(args[6]).get_number().unwrap_or(1.0) as i32;
+        let radius: f32 = ByondValue(args[5]).get_number().unwrap_or(8.0).clamp(1.0, MAX_LOCAL_R as f32);
 
         let map = match WORLD_MAP.read() {
             Ok(m) => m,
@@ -810,110 +783,26 @@ pub unsafe extern "C" fn calculate_shadows_step(argc: u32, argv: *const CByondVa
         };
 
         let r_i32 = radius.ceil() as i32;
-        let center_x = end_px.floor() as i32;
-        let center_y = end_py.floor() as i32;
+        let center_x = px.floor() as i32;
+        let center_y = py.floor() as i32;
 
-        let mut walls = HashSet::new();
-        let mut trees_raw: Vec<(i32, i32, f32, f32)> = Vec::with_capacity(64);
-
-        for dx in -r_i32..=r_i32 {
-            for dy in -r_i32..=r_i32 {
-                let tx = center_x + dx;
-                let ty = center_y + dy;
-
-                match map.get(tx, ty, pz) {
-                    1 => { walls.insert((tx, ty)); }
-                    2 => {
-                        trees_raw.push((tx, ty, tx as f32 + 0.5, ty as f32 + 0.5));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let grid = LocalGrid::from_map(&map, center_x, center_y, pz, r_i32);
 
         let box_r = radius + 1.5;
         let mut nearby_boxes: Vec<ShadowBox> = Vec::with_capacity(16);
         for sbox in map.boxes.values() {
             if sbox.z == pz
-                && sbox.x2 >= (end_px - box_r)
-                && sbox.x1 <= (end_px + box_r)
-                && sbox.y2 >= (end_py - box_r)
-                && sbox.y1 <= (end_py + box_r)
+                && sbox.x2 >= (px - box_r)
+                && sbox.x1 <= (px + box_r)
+                && sbox.y2 >= (py - box_r)
+                && sbox.y1 <= (py + box_r)
             {
                 nearby_boxes.push(*sbox);
             }
         }
 
-        let mut out = Vec::with_capacity(if num_frames == 4 { 2048 } else { 512 });
-
-        if num_frames != 4 {
-            emit_frame_geometry(end_px, end_py, radius, &walls, &trees_raw, &nearby_boxes,
-                &mut |key, ax, ay, m| {
-                    out.push(ByondValue::new_num(ax as f32));
-                    out.push(ByondValue::new_num(ay as f32));
-                    for val in m {
-                        out.push(ByondValue::new_num(val));
-                    }
-                    out.push(ByondValue::new_num(key as f32));
-                },
-            );
-        } else {
-            let mut entries: Vec<TriFrames> = Vec::with_capacity(160);
-            let mut key_to_idx: HashMap<u32, usize> = HashMap::with_capacity(160);
-
-            for f in 0..4 {
-                let progress = (f + 1) as f32 * 0.25;
-                let curr_px = start_px + (end_px - start_px) * progress;
-                let curr_py = start_py + (end_py - start_py) * progress;
-
-                emit_frame_geometry(curr_px, curr_py, radius, &walls, &trees_raw, &nearby_boxes,
-                    &mut |key, ax, ay, m| {
-                        if let Some(&idx) = key_to_idx.get(&key) {
-                            let entry = &mut entries[idx];
-                            entry.mats[f] = m;
-                            entry.mask |= 1 << f;
-                        } else {
-                            let idx = entries.len();
-                            key_to_idx.insert(key, idx);
-                            let mut mats = [[0.0; 6]; 4];
-                            mats[f] = m;
-                            entries.push(TriFrames {
-                                key,
-                                anchor_x: ax,
-                                anchor_y: ay,
-                                mask: 1 << f,
-                                mats,
-                            });
-                        }
-                    },
-                );
-            }
-
-            for entry in &mut entries {
-                if (entry.mask & 0b1000) == 0 {
-                    continue;
-                }
-
-                let first_f = entry.mask.trailing_zeros() as usize;
-                let mut last_valid = entry.mats[first_f];
-                for ff in 0..4 {
-                    if (entry.mask & (1 << ff)) != 0 {
-                        last_valid = entry.mats[ff];
-                    } else {
-                        entry.mats[ff] = last_valid;
-                    }
-                }
-
-                out.push(ByondValue::new_num(entry.anchor_x as f32));
-                out.push(ByondValue::new_num(entry.anchor_y as f32));
-                for ff in 0..4 {
-                    for val in entry.mats[ff] {
-                        out.push(ByondValue::new_num(val));
-                    }
-                }
-                out.push(ByondValue::new_num(entry.key as f32));
-            }
-        }
+        let mut out = Vec::with_capacity(1024);
+        build_visibility_polygon(anchor_x, anchor_y, px, py, radius, &grid, &nearby_boxes, &mut out);
 
         match ByondValue::new_list() {
             Ok(byond_list) => {
@@ -932,7 +821,9 @@ pub unsafe extern "C" fn calculate_shadows_step(argc: u32, argv: *const CByondVa
 
 #[inline(always)]
 fn ray_hits_box_strict(px: f32, py: f32, dx: f32, dy: f32, dist: f32, bx1: f32, by1: f32, bx2: f32, by2: f32) -> bool {
-    if dist < 0.0001 { return false; }
+    if dist < 0.0001 {
+        return false;
+    }
 
     let mut t_min = f32::NEG_INFINITY;
     let mut t_max = f32::INFINITY;
@@ -940,7 +831,9 @@ fn ray_hits_box_strict(px: f32, py: f32, dx: f32, dy: f32, dist: f32, bx1: f32, 
     if dx.abs() > 0.0001 {
         let mut tx1 = (bx1 - px) / dx;
         let mut tx2 = (bx2 - px) / dx;
-        if tx1 > tx2 { std::mem::swap(&mut tx1, &mut tx2); }
+        if tx1 > tx2 {
+            std::mem::swap(&mut tx1, &mut tx2);
+        }
         t_min = t_min.max(tx1);
         t_max = t_max.min(tx2);
     } else if px < bx1 || px > bx2 {
@@ -950,7 +843,9 @@ fn ray_hits_box_strict(px: f32, py: f32, dx: f32, dy: f32, dist: f32, bx1: f32, 
     if dy.abs() > 0.0001 {
         let mut ty1 = (by1 - py) / dy;
         let mut ty2 = (by2 - py) / dy;
-        if ty1 > ty2 { std::mem::swap(&mut ty1, &mut ty2); }
+        if ty1 > ty2 {
+            std::mem::swap(&mut ty1, &mut ty2);
+        }
         t_min = t_min.max(ty1);
         t_max = t_max.min(ty2);
     } else if py < by1 || py > by2 {
@@ -962,24 +857,20 @@ fn ray_hits_box_strict(px: f32, py: f32, dx: f32, dy: f32, dist: f32, bx1: f32, 
     }
 
     let margin = (0.1_f32 / dist).min(0.49);
-
     t_min <= t_max && t_max > margin && t_min < (1.0 - margin)
 }
 
-
 #[inline(always)]
-fn is_point_visible(px: f32, py: f32, tx: f32, ty: f32, walls: &HashSet<(i32, i32)>) -> bool {
+fn is_point_visible(px: f32, py: f32, tx: f32, ty: f32, walls: &[(f32, f32)]) -> bool {
     let dx = tx - px;
     let dy = ty - py;
     let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 0.0001 { return true; }
+    if dist < 0.0001 {
+        return true;
+    }
 
-    for &(wx, wy) in walls {
-        let bx1 = wx as f32;
-        let by1 = wy as f32;
-        let bx2 = bx1 + 1.0;
-        let by2 = by1 + 1.0;
-        if ray_hits_box_strict(px, py, dx, dy, dist, bx1, by1, bx2, by2) {
+    for &(bx1, by1) in walls {
+        if ray_hits_box_strict(px, py, dx, dy, dist, bx1, by1, bx1 + 1.0, by1 + 1.0) {
             return false;
         }
     }
@@ -989,12 +880,14 @@ fn is_point_visible(px: f32, py: f32, tx: f32, ty: f32, walls: &HashSet<(i32, i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) -> CByondValue {
     let result = std::panic::catch_unwind(|| {
-        if argc < 4 || argv.is_null() { return ByondValue::null(); }
+        if argc < 4 || argv.is_null() {
+            return ByondValue::null();
+        }
         let args = unsafe { std::slice::from_raw_parts(argv, argc as usize) };
         let px = ByondValue(args[0]).get_number().unwrap_or(0.0);
         let py = ByondValue(args[1]).get_number().unwrap_or(0.0);
         let pz = ByondValue(args[2]).get_number().unwrap_or(1.0) as i32;
-        let radius = ByondValue(args[3]).get_number().unwrap_or(8.0);
+        let radius = ByondValue(args[3]).get_number().unwrap_or(8.0).clamp(1.0, MAX_LOCAL_R as f32);
 
         let map = match WORLD_MAP.read() {
             Ok(m) => m,
@@ -1005,13 +898,13 @@ pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) 
         let center_x = px.floor() as i32;
         let center_y = py.floor() as i32;
 
-        let mut walls = HashSet::new();
-        for dx in -r_i32..=r_i32 {
-            for dy in -r_i32..=r_i32 {
+        let mut walls: Vec<(f32, f32)> = Vec::with_capacity(96);
+        for dy in -r_i32..=r_i32 {
+            let ty = center_y + dy;
+            for dx in -r_i32..=r_i32 {
                 let tx = center_x + dx;
-                let ty = center_y + dy;
                 if map.get(tx, ty, pz) == 1 {
-                    walls.insert((tx, ty));
+                    walls.push((tx as f32, ty as f32));
                 }
             }
         }
@@ -1019,12 +912,13 @@ pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) 
         let check_radius = radius + 2.0;
         let mut nearby_boxes = Vec::new();
         for sbox in map.boxes.values() {
-            if sbox.z == pz {
-                let in_view_x = sbox.x2 >= (px - check_radius) && sbox.x1 <= (px + check_radius);
-                let in_view_y = sbox.y2 >= (py - check_radius) && sbox.y1 <= (py + check_radius);
-                if in_view_x && in_view_y {
-                    nearby_boxes.push(sbox);
-                }
+            if sbox.z == pz
+                && sbox.x2 >= (px - check_radius)
+                && sbox.x1 <= (px + check_radius)
+                && sbox.y2 >= (py - check_radius)
+                && sbox.y1 <= (py + check_radius)
+            {
+                nearby_boxes.push(sbox);
             }
         }
 
@@ -1033,54 +927,47 @@ pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) 
         for sbox in &nearby_boxes {
             let in_view_x = sbox.x2 >= (px - radius) && sbox.x1 <= (px + radius);
             let in_view_y = sbox.y2 >= (py - radius) && sbox.y1 <= (py + radius);
-
             if !in_view_x || !in_view_y {
                 continue;
             }
 
-            let cx = (sbox.x1 + sbox.x2) / 2.0;
-            let cy = (sbox.y1 + sbox.y2) / 2.0;
+            let cx = (sbox.x1 + sbox.x2) * 0.5;
+            let cy = (sbox.y1 + sbox.y2) * 0.5;
             let tx1 = sbox.x1 + (sbox.x2 - sbox.x1) * 0.05;
             let tx2 = sbox.x2 - (sbox.x2 - sbox.x1) * 0.05;
             let ty1 = sbox.y1 + (sbox.y2 - sbox.y1) * 0.05;
             let ty2 = sbox.y2 - (sbox.y2 - sbox.y1) * 0.05;
 
-            let targets = [
-                (cx, cy),
-                (cx, ty1),
-                (cx, ty2),
-                (tx1, cy),
-                (tx2, cy)
-            ];
-
-            let mut occluded_by_prop = true;
+            let targets = [(cx, cy), (cx, ty1), (cx, ty2), (tx1, cy), (tx2, cy)];
+            let mut occluded = true;
 
             for &(target_x, target_y) in &targets {
-                    if !is_point_visible(px, py, target_x, target_y, &walls) {
+                if !is_point_visible(px, py, target_x, target_y, &walls) {
+                    continue;
+                }
+
+                let dx = target_x - px;
+                let dy = target_y - py;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                let mut point_blocked = false;
+                for other_box in &nearby_boxes {
+                    if other_box.id == sbox.id {
                         continue;
                     }
-
-                    let dx = target_x - px;
-                    let dy = target_y - py;
-                    let dist = (dx * dx + dy * dy).sqrt();
-
-                    let mut point_blocked = false;
-                    for other_box in &nearby_boxes {
-                        if other_box.id == sbox.id { continue; }
-
-                        if ray_hits_box_strict(px, py, dx, dy, dist, other_box.x1, other_box.y1, other_box.x2, other_box.y2) {
-                            point_blocked = true;
-                            break;
-                        }
-                    }
-
-                    if !point_blocked {
-                        occluded_by_prop = false;
+                    if ray_hits_box_strict(px, py, dx, dy, dist, other_box.x1, other_box.y1, other_box.x2, other_box.y2) {
+                        point_blocked = true;
                         break;
                     }
                 }
 
-            if !occluded_by_prop {
+                if !point_blocked {
+                    occluded = false;
+                    break;
+                }
+            }
+
+            if !occluded {
                 visible_ids.push(ByondValue::new_num(sbox.id as f32));
             }
         }
@@ -1089,7 +976,7 @@ pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) 
             Ok(byond_list) => {
                 let _ = byond_list.write_list(&visible_ids);
                 byond_list
-            },
+            }
             Err(_) => ByondValue::null(),
         }
     });
@@ -1098,14 +985,4 @@ pub unsafe extern "C" fn get_visible_boxes(argc: u32, argv: *const CByondValue) 
         Ok(val) => val.0,
         Err(_) => ByondValue::null().0,
     }
-}
-#[inline(always)]
-fn extend_point(from_x: f32, from_y: f32, to_x: f32, to_y: f32, dist: f32) -> (f32, f32) {
-    let dx = to_x - from_x;
-    let dy = to_y - from_y;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 0.001 {
-        return (to_x, to_y);
-    }
-    (to_x + (dx / len) * dist, to_y + (dy / len) * dist)
 }
